@@ -2,7 +2,8 @@
 // Streaming over the ST BLE TinyShield (BlueNRG-MS, TinyCircuits STBLE library).
 // stream.py writes to the Nordic UART service: per frame a 2-byte little-endian length, then that
 // frame's bits exactly as in frames.h. Length 0xFFFF clears the picture (sent when the video loops).
-// The board notifies how many bytes it has received and used, and seek button presses (see bleReport).
+// The board notifies how many bytes it has received and used, seek button presses, and its tilt,
+// pause and sleep state so stream.py can mirror the screen (see bleReport).
 // To seek, stream.py sends length 0xFFFE, then the target frame drawn from a blank picture; the board
 // drops everything it gets between the press and that marker.
 #define RING 4096  // must match stream.py
@@ -44,14 +45,22 @@ void bleSetup() {
 uint32_t ackedRx;
 uint8_t seekSeq, seekKind;  // seekSeq counts presses; seekKind: 1 forward 5 s, 2 back 5 s, 3 restart
 uint8_t seekState;          // 1: dropping data until the 0xFFFE marker, 2: marker seen, drawing the frame
+uint32_t reportMs;
+// 16 bytes: uint32 received, uint32 used, uint8 seek count, uint8 seek kind, int16 gx, int16 gy
+// (low-passed gravity), uint8 flags (1: paused, 2: asleep), uint8 battery bar 0..14.
 void bleReport() {
   HCI_Process();  // sending a command discards queued events to make room, so take our data first
-  uint8_t r[10];
+  uint8_t r[16];
+  int16_t g[2] = {(int16_t)gx, (int16_t)gy};
   memcpy(r, &rxBytes, 4);
   memcpy(r + 4, &usedBytes, 4);
   r[8] = seekSeq;
   r[9] = seekKind;
+  memcpy(r + 10, g, 4);
+  r[14] = paused | asleep << 1;
+  r[15] = batteryFill;
   ackedRx = rxBytes;
+  reportMs = millis();
   aci_gatt_update_char_value(uartServ, uartTx, 0, sizeof(r), r);
 }
 
@@ -65,7 +74,8 @@ void bleSeek(uint8_t kind) {
 
 void bleLoop() {
   HCI_Process();
-  if (bleConnected && rxBytes - ackedRx >= 100) bleReport();  // let stream.py send more
+  // let stream.py send more; while paused or asleep, keep its mirror up to date
+  if (bleConnected && (rxBytes - ackedRx >= 100 || millis() - reportMs >= 100)) bleReport();
   if (bleAdvertise) {
     bleAdvertise = false;
     const char name[] = {AD_TYPE_COMPLETE_LOCAL_NAME, 'B', 'a', 'd', 'A', 'p', 'p', 'l', 'e'};

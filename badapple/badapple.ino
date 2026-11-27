@@ -109,12 +109,14 @@ static void fillRect(int x, int y, int w, int h, uint8_t c) {
 }
 
 // Paused: pause bars and battery level in the top corners (battery: 3.3 V empty, 4.2 V full).
+uint8_t batteryFill;  // last battery bar drawn, 0..14 (reported to stream.py)
 static void drawPauseOverlay() {
   const uint8_t gray = 0x92, green = 0x1C, red = 0xE0;
   fillRect(2, 2, 3, 10, gray);
   fillRect(7, 2, 3, 10, gray);
   int mv = analogRead(A4) * 3300L * 2 / 4095;  // A4 reads the battery through a 1/2 divider
   int fill = constrain((mv - 3300) * 14 / 900, 0, 14);
+  batteryFill = fill;
   fillRect(76, 3, 16, 8, gray);
   fillRect(92, 5, 2, 4, gray);
   fillRect(77, 4, 14, 6, 0x00);
@@ -190,11 +192,11 @@ void setup() {
 
 // Lower right: play/pause. Upper right / upper left: skip 5 s forward / back. Lower left: restart.
 // Double-tap the case: play/pause. Face down: screen off and paused until turned back up.
+bool paused, asleep;  // outside loop() so bleReport can send them
 void loop() {
 #ifdef BLE_STREAM
   bleLoop();
 #endif
-  static bool paused, asleep;
   static uint8_t lastButtons, faceDownTicks;
   static uint32_t next = micros(), lastPoll, lastPressMs = -10000, tapMs;
   uint8_t pressed = 0;

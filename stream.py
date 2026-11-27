@@ -1,14 +1,14 @@
 #!/usr/bin/env -S uv run --script
 # /// script
-# dependencies = ["bleak", "numpy", "sounddevice"]
+# dependencies = ["bleak", "numpy", "pygame-ce", "sounddevice"]
 # ///
 """Stream badapple/frames.h over Bluetooth to a TinyScreen+ running the BLE_STREAM build.
 
 usage: uv run stream.py [--frames badapple/frames.h] [--audio VIDEO]
-Loops the video until you press Ctrl+C. With --audio (the video convert.py was given; needs ffmpeg),
+Loops the video until you press Ctrl+C or close the window, which mirrors the board's screen. With --audio (the video convert.py was given; needs ffmpeg),
 the computer plays its soundtrack in step with the frame the board is showing, pausing with it.
 """
-import argparse, asyncio, bisect, re, subprocess, time
+import argparse, asyncio, bisect, multiprocessing, re, subprocess, time
 import numpy as np, sounddevice as sd
 from bleak import BleakClient, BleakScanner
 
@@ -34,8 +34,8 @@ def keyframe(pic, k):
 
 
 def load(path):
-    """Split frames.h's bitstream into one byte-aligned chunk per frame, plus each frame's picture
-    as a keyframe (drawn from a blank picture) for seeking."""
+    """Split frames.h's bitstream into one byte-aligned chunk per frame. Also returns each frame's
+    picture, and as a keyframe (drawn from a blank picture) for seeking."""
     src = open(path).read()
     d = {k: int(v) for k, v in re.findall(r"#define (\w+) (\d+)", src)}
     data = bytes(int(x) for x in re.findall(r"\d+", src.split("{", 1)[1]))
@@ -48,7 +48,7 @@ def load(path):
         p += 1
         return v
 
-    frames, keys, pic = [], [], np.zeros(n, np.uint8)
+    frames, keys, pics, pic = [], [], [], np.zeros(n, np.uint8)
     for _ in range(d["FRAME_COUNT"]):
         start, pos, cur = p, 0, 0
         while pos < n:  # skip this frame's runs, reading exactly as the board does
@@ -70,7 +70,65 @@ def load(path):
         frames.append((v << (nbytes * 8 - nbits)).to_bytes(nbytes, "big"))
         keys.append(keyframe(pic, k))
         assert len(keys[-1]) <= FRAME_MAX
-    return frames, keys, d["FRAME_US"]
+        pics.append(pic.reshape(d["SRC_H"], d["SRC_W"]).copy())
+    return frames, keys, pics, d["FRAME_US"]
+
+
+def bgr233(c):  # the display's 8-bit colour: bbbgggrr
+    return (c & 3) * 255 // 3, (c >> 2 & 7) * 255 // 7, (c >> 5) * 255 // 7
+
+
+def mirror(conn):
+    """Redraw the board's 96x64 screen in a window, as badapple.ino's render() and pause overlay do.
+    Runs in its own process: on macOS, pygame in the same process stops Bluetooth from working."""
+    import pygame
+    pygame.init()
+    win = pygame.display.set_mode((96 * 6, 64 * 6))
+    pygame.display.set_caption("TinyScreen+")
+    oy, ox = np.mgrid[0:64, 0:96]
+    cs, ss = None, 0
+    while True:
+        for e in pygame.event.get():
+            if e.type == pygame.QUIT:
+                return
+        if not conn.poll(1 / 30):
+            continue
+        while conn.poll():  # only the latest state matters
+            pic, gx, gy, flags, battery = conn.recv()
+        h, w = pic.shape
+        if cs is None:
+            cs = (w << 16) // 96  # upright until the board says otherwise; 16.16 fixed point as on the board
+        if gx * gx + gy * gy > 512 * 512:  # nearly flat: keep the last angle
+            m = np.hypot(gx, gy)
+            c, s_ = abs(gx) / m, abs(gy) / m
+            p = min(w / 2 / (48 * c + 32 * s_), h / 2 / (48 * s_ + 32 * c))
+            cs, ss = int(gx / m * p * 65536), int(gy / m * p * 65536)
+        u = np.trunc((-95 * cs + (2 * oy - 63) * ss) / 2).astype(np.int64) + (w << 15) + ox * cs  # C rounds to 0
+        v = np.trunc(((2 * oy - 63) * cs + 95 * ss) / 2).astype(np.int64) + (h << 15) - ox * ss
+        sx, sy = u >> 16, v >> 16
+        ok = (u >= 0) & (v >= 0) & (sx < w) & (sy < h)
+        img = np.zeros((64, 96, 3), np.uint8)
+        img[ok & (pic[sy.clip(0, h - 1), sx.clip(0, w - 1)] == 1)] = 255
+        if flags & 2:  # asleep: screen off
+            img[:] = 0
+        elif flags & 1:  # paused: pause bars and battery
+            for x, y, rw, rh, col in [(2, 2, 3, 10, 0x92), (7, 2, 3, 10, 0x92), (76, 3, 16, 8, 0x92),
+                                      (92, 5, 2, 4, 0x92), (77, 4, 14, 6, 0x00),
+                                      (77, 4, battery, 6, 0x1C if battery > 3 else 0xE0)]:
+                img[y:y + rh, x:x + rw] = bgr233(col)
+        win.blit(pygame.transform.scale(pygame.surfarray.make_surface(img.swapaxes(0, 1)), win.get_size()), (0, 0))
+        pygame.display.flip()
+
+
+async def feed_mirror(state, quit):
+    """Start the mirror window and send it state() 30 times a second; quit() once it is closed."""
+    rx, tx = multiprocessing.Pipe(duplex=False)
+    proc = multiprocessing.Process(target=mirror, args=(rx,), daemon=True)
+    proc.start()
+    while proc.is_alive():
+        tx.send(state())
+        await asyncio.sleep(1 / 30)
+    quit()
 
 
 def play_audio(path, board_time):
@@ -104,7 +162,7 @@ async def main():
     ap.add_argument("--frames", default="badapple/frames.h")
     ap.add_argument("--audio", help="video to take the soundtrack from")
     args = ap.parse_args()
-    frames, keys, frame_us = load(args.frames)
+    frames, keys, pics, frame_us = load(args.frames)
     seek_frames = 5_000_000 // frame_us
     print(f"{len(frames)} frames, largest {max(map(len, frames))} bytes. Looking for BadApple...")
     dev = await BleakScanner.find_device_by_name("BadApple", timeout=20)
@@ -115,10 +173,13 @@ async def main():
         ends = []  # (stream offset where each sent frame ends, its number counting from 1)
         shown = (0, 0.0)  # frame the board shows (0: none yet), and when it got there
         seq, seek = 0, 0  # board's count of seek presses, and the latest press not yet handled
+        tilt = (1024, 0, 0, 0)  # board's gx, gy, flags (1 paused, 2 asleep), battery bar
 
-        def on_report(_, b):  # board reports bytes it has received and played, and seek presses
-            nonlocal got, used, shown, seq, seek
+        def on_report(_, b):  # board reports bytes it has received and played, seek presses, tilt
+            nonlocal got, used, shown, seq, seek, tilt
             got, used = int.from_bytes(b[:4], "little"), int.from_bytes(b[4:8], "little")
+            tilt = (int.from_bytes(b[10:12], "little", signed=True), int.from_bytes(b[12:14], "little", signed=True),
+                    b[14], b[15])
             if b[8] != seq:
                 seq, seek = b[8], b[9]
             k = bisect.bisect_right(ends, (used, len(frames)))
@@ -131,6 +192,8 @@ async def main():
             return None if not f else (f - 1) * frame_us / 1e6 + min(time.monotonic() - t, frame_us / 1e6)
 
         audio = args.audio and play_audio(args.audio, board_time)
+        blank, me = np.zeros_like(pics[0]), asyncio.current_task()
+        screen = asyncio.create_task(feed_mirror(lambda: (pics[shown[0] - 1] if shown[0] else blank, *tilt), me.cancel))
         await c.start_notify(FROM_BOARD, on_report)
         print("Connected, streaming. Ctrl+C to stop.")
         t0 = time.time()
@@ -167,5 +230,5 @@ async def main():
 if __name__ == "__main__":
     try:
         asyncio.run(main())
-    except KeyboardInterrupt:
+    except (KeyboardInterrupt, asyncio.CancelledError):
         pass
