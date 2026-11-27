@@ -1,6 +1,7 @@
 # tinyscreenplus-badapple
 
 Bad Apple!! on a TinyCircuits TinyScreen+ (SAMD21, 96x64 SSD1331 OLED), played standalone from flash.
+With the Accelerometer TinyShield (BMA253) stacked on, the picture stays level with the ground however you hold the board.
 
 ## Play it (`badapple/`)
 
@@ -9,7 +10,12 @@ arduino-cli lib install TinyScreen
 arduino-cli compile -b TinyCircuits:samd:tinyscreen -u -p <port> badapple
 ```
 
-The whole 3:39 video, 3286 frames at 56x42 and 15 fps, scaled to 85x64 on screen (4:3, thin side bars). It loops forever. No sound: the board has no speaker.
+The whole 3:39 video, 3286 frames at 56x42 and 15 fps. It loops forever. No sound: the board has no speaker.
+
+The video is rotated every frame to match gravity, so its top always points up, at any angle.
+It is drawn about 51x38 on screen: small enough that its diagonal fits the 64 px screen height, so it never clips or changes size as it turns.
+Lying flat, gravity gives no direction, so it keeps the last angle.
+Written for the accelerometer shield; not tested without it.
 
 ### Buttons
 
@@ -19,13 +25,17 @@ The whole 3:39 video, 3286 frames at 56x42 and 15 fps, scaled to 85x64 on screen
 | Upper right | Skip forward 5 s |
 | Upper left | Skip back 5 s |
 | Lower left | Restart |
+| Double-tap the case | Play / pause (ignored within 0.7 s of a button press) |
+| Lay it face down | Screen off and paused; turn it back up to carry on |
+
+While paused, the top corners show pause bars and the battery level (3.3 V empty, 4.2 V full, read on A4).
 
 Each frame only stores what changed from the one before, so playing saves a 294-byte snapshot every 10 s of video (6.5 KB RAM in total).
 Seeking back restarts from the nearest snapshot: 69 ms in the worst case, against 2.1 s when it had to decode again from the start.
 
 How it fits in 248 KB of flash: each 1-bit frame is XORed with the previous one, and the runs of unchanged and changed pixels are Exp-Golomb coded (k=4 and k=1).
-That makes the video 219 KB, about 66 bytes per frame (1 bit per pixel would be 294 bytes). The sketch is 235 KB in total.
-Decoding and drawing take about 15 ms per frame, well inside the 66 ms a frame lasts at 15 fps.
+That makes the video 219 KB, about 66 bytes per frame (1 bit per pixel would be 294 bytes). The sketch is 244 KB in total.
+Reading the accelerometer, decoding and drawing the rotated frame take at most 5.4 ms (measured), well inside the 66 ms a frame lasts at 15 fps.
 
 Size options measured on this video (the free flash is about 225 KB):
 

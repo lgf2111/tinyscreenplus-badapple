@@ -1,11 +1,13 @@
 // Bad Apple!! player for TinyScreen+. Frame data comes from convert.py (see frames.h).
 #include <SPI.h>
+#include <Wire.h>
 #include <TinyScreen.h>
 #include "frames.h"
 
-#define OUT_H 64
-#define OUT_W (SRC_W * OUT_H / SRC_H)  // keep aspect ratio
-#define X0 ((96 - OUT_W) / 2)
+// Accelerometer TinyShield: BMA253 at 0x18, 1024 counts per g. Measured on this board:
+// +x points to the top of the screen, +y to the right, +z into the screen.
+#define ACC_ADDR 0x18
+#define G 1024
 
 TinyScreen display = TinyScreen(TinyScreenPlus);
 uint8_t fb[SRC_W * SRC_H];  // current frame, 0/1 per pixel
@@ -38,18 +40,77 @@ static void decodeFrame() {
   }
 }
 
+static void accWrite(uint8_t reg, uint8_t v) {
+  Wire.beginTransmission(ACC_ADDR);
+  Wire.write(reg);
+  Wire.write(v);
+  Wire.endTransmission();
+}
+
+static void accRead(uint8_t reg, uint8_t *buf, uint8_t n) {
+  Wire.beginTransmission(ACC_ADDR);
+  Wire.write(reg);
+  Wire.endTransmission();
+  Wire.requestFrom(ACC_ADDR, n);
+  for (uint8_t i = 0; i < n; i++) buf[i] = Wire.read();
+}
+
+int32_t gx = G, gy, gz;  // low-passed gravity; starts as "upright"
+
+static void readGravity() {
+  uint8_t b[6];
+  accRead(0x02, b, 6);
+  int32_t ax = (int16_t)(b[1] << 8 | b[0]) >> 4;
+  int32_t ay = (int16_t)(b[3] << 8 | b[2]) >> 4;
+  int32_t az = (int16_t)(b[5] << 8 | b[4]) >> 4;
+  gx += (ax - gx) / 4;  // ~0.25 s smoothing at 15 fps
+  gy += (ay - gy) / 4;
+  gz += (az - gz) / 4;
+}
+
+// Draw fb rotated so its top always points away from the ground. The image is sized so its
+// diagonal fits the 64 px screen height: it never clips at any angle and never changes size.
 static void render() {
-  for (int y = 0; y < 64; y++) {
-    const uint8_t *row = &fb[(y * SRC_H / OUT_H) * SRC_W];
-    uint8_t *o = &out[y * 96 + X0];
-    for (int x = 0; x < OUT_W; x++) o[x] = row[x * SRC_W / OUT_W] ? 0xFF : 0x00;
+  static int32_t cs = 65536, ss;  // cos/sin of the tilt times source px per screen px, 16.16
+  int32_t m2 = gx * gx + gy * gy;
+  if (m2 > (G / 2) * (G / 2)) {  // nearly flat: keep the last angle
+    float k = sqrtf(SRC_W * SRC_W + SRC_H * SRC_H) / 64 * 65536 / sqrtf(m2);
+    cs = gx * k;
+    ss = gy * k;
+  }
+  for (int oy = 0; oy < 64; oy++) {
+    int32_t u = (-95 * cs + (2 * oy - 63) * ss) / 2 + (SRC_W << 15);  // pixel centres
+    int32_t v = ((2 * oy - 63) * cs + 95 * ss) / 2 + (SRC_H << 15);
+    uint8_t *o = &out[oy * 96];
+    for (int ox = 0; ox < 96; ox++, u += cs, v -= ss) {
+      uint32_t sx = u >> 16, sy = v >> 16;  // negative wraps to huge: out of range
+      o[ox] = (sx < SRC_W && sy < SRC_H && fb[sy * SRC_W + sx]) ? 0xFF : 0x00;
+    }
   }
 }
 
-static void sendFrame() {
+static void fillRect(int x, int y, int w, int h, uint8_t c) {
+  for (int j = y; j < y + h; j++) memset(&out[j * 96 + x], c, w);
+}
+
+// Paused: pause bars and battery level in the top corners (battery: 3.3 V empty, 4.2 V full).
+static void drawPauseOverlay() {
+  const uint8_t gray = 0x92, green = 0x1C, red = 0xE0;
+  fillRect(2, 2, 3, 10, gray);
+  fillRect(7, 2, 3, 10, gray);
+  int mv = analogRead(A4) * 3300L * 2 / 4095;  // A4 reads the battery through a 1/2 divider
+  int fill = constrain((mv - 3300) * 14 / 900, 0, 14);
+  fillRect(76, 3, 16, 8, gray);
+  fillRect(92, 5, 2, 4, gray);
+  fillRect(77, 4, 14, 6, 0x00);
+  fillRect(77, 4, fill, 6, fill > 3 ? green : red);
+}
+
+static void sendFrame(bool overlay) {
   while (!display.getReadyStatusDMA());  // out is still being sent
   display.endTransfer();
   render();
+  if (overlay) drawPauseOverlay();
   display.goTo(0, 0);
   display.startData();
   display.writeBufferDMA(out, sizeof(out));
@@ -102,40 +163,73 @@ void setup() {
   display.setBitDepth(TSBitDepth8);
   display.setBrightness(15);
   display.initDMA();
-  memset(out, 0, sizeof(out));
+  Wire.begin();
+  accWrite(0x21, 0x07);  // latch interrupt status until we clear it
+  accWrite(0x16, 0x10);  // enable double-tap detection
+  analogReadResolution(12);
   rewindVideo();
 }
 
 // Lower right: play/pause. Upper right / upper left: skip 5 s forward / back. Lower left: restart.
+// Double-tap the case: play/pause. Face down: screen off and paused until turned back up.
 void loop() {
-  static bool paused;
-  static uint8_t lastButtons;
-  static uint32_t next = micros();
-  static uint32_t lastPoll;
+  static bool paused, asleep;
+  static uint8_t lastButtons, faceDownTicks;
+  static uint32_t next = micros(), lastPoll, lastPressMs = -10000, tapMs;
   uint8_t pressed = 0;
   if (millis() - lastPoll >= 20) {  // sampling every 20 ms debounces the switches
     lastPoll = millis();
     uint8_t buttons = display.getButtons();
     pressed = buttons & ~lastButtons;
     lastButtons = buttons;
+    if (buttons) lastPressMs = millis();
+    uint8_t st;
+    accRead(0x09, &st, 1);
+    if (st & 0x10) {  // double tap
+      accWrite(0x21, 0x87);  // clear the latch
+      if (!tapMs) tapMs = millis() | 1;
+    }
+  }
+  // Pressing buttons also shakes the board, so drop a double tap that comes within 0.7 s of a press.
+  if (tapMs && millis() - tapMs > 150) {
+    if ((int32_t)(tapMs - lastPressMs) > 700 && !asleep) paused = !paused;
+    tapMs = 0;
   }
 
-  int32_t shown = decoded - 1;
-  if (pressed & TSButtonLowerRight) paused = !paused;
-  if (pressed & (TSButtonUpperRight | TSButtonUpperLeft | TSButtonLowerLeft)) {
-    if (pressed & TSButtonUpperRight) seekTo(shown + SEEK_FRAMES);
-    if (pressed & TSButtonUpperLeft) seekTo(shown - SEEK_FRAMES);
-    if (pressed & TSButtonLowerLeft) seekTo(0);
-    sendFrame();
-    next = micros() + FRAME_US;
+  if (!asleep) {
+    int32_t shown = decoded - 1;
+    if (pressed & TSButtonLowerRight) paused = !paused;
+    if (pressed & (TSButtonUpperRight | TSButtonUpperLeft | TSButtonLowerLeft)) {
+      if (pressed & TSButtonUpperRight) seekTo(shown + SEEK_FRAMES);
+      if (pressed & TSButtonUpperLeft) seekTo(shown - SEEK_FRAMES);
+      if (pressed & TSButtonLowerLeft) seekTo(0);
+      sendFrame(paused);
+    }
+    if (pressed & TSButtonLowerRight) sendFrame(paused);  // show or clear the overlay now
   }
-  if (paused) {
-    next = micros() + FRAME_US;  // resume without rushing to catch up
-    return;
-  }
+
   if ((int32_t)(micros() - next) < 0) return;
   next += FRAME_US;
-  if (decoded == FRAME_COUNT) rewindVideo();  // loop
-  step();
-  sendFrame();
+  if ((int32_t)(micros() - next) > 0) next = micros();  // after a seek or sleep, don't rush to catch up
+  readGravity();
+
+  // Face down: +z (into the screen) points up, so the sensor reads about +1 g on z.
+  bool down = gz > G * 8 / 10;
+  faceDownTicks = down ? min(faceDownTicks + 1, 255) : 0;
+  if (!asleep && faceDownTicks > 15) {  // about 1 s
+    asleep = true;
+    while (!display.getReadyStatusDMA());
+    display.endTransfer();
+    display.off();
+  } else if (asleep && gz < G / 2) {
+    asleep = false;
+    display.on();
+  }
+  if (asleep) return;
+
+  if (!paused) {
+    if (decoded == FRAME_COUNT) rewindVideo();  // loop
+    step();
+  }
+  sendFrame(paused);  // also redraws a paused frame so it stays level as the board turns
 }
