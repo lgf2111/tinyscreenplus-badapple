@@ -20,6 +20,7 @@ uint8_t fb[SRC_W * SRC_H];  // current frame, 0/1 per pixel
 uint8_t out[96 * 64];       // 8-bit color frame sent by DMA
 #ifdef BLE_STREAM
 const uint8_t *bits;  // points at each received frame
+extern uint8_t seekState;  // in ble.ino
 #else
 const uint8_t *bits = frameData;
 #endif
@@ -80,15 +81,17 @@ static void readGravity() {
   gz += (az - gz) / 4;
 }
 
-// Draw fb rotated so its top always points away from the ground. The image is sized so its
-// diagonal fits the 64 px screen height: it never clips at any angle and never changes size.
+// Draw fb rotated so its top always points away from the ground, zoomed just enough at each angle
+// that it covers the whole screen (upright: full width, 4 rows cut top and bottom).
 static void render() {
-  static int32_t cs = 65536, ss;  // cos/sin of the tilt times source px per screen px, 16.16
+  static int32_t cs = (SRC_W << 16) / 96, ss;  // cos/sin of the tilt times source px per screen px, 16.16
   int32_t m2 = gx * gx + gy * gy;
   if (m2 > (G / 2) * (G / 2)) {  // nearly flat: keep the last angle
-    float k = sqrtf(SRC_W * SRC_W + SRC_H * SRC_H) / 64 * 65536 / sqrtf(m2);
-    cs = gx * k;
-    ss = gy * k;
+    float m = sqrtf(m2), c = fabsf(gx) / m, s = fabsf(gy) / m;
+    // The screen's half-size, turned into the picture, must fit inside the picture's half-size.
+    float p = fminf(SRC_W / 2.0f / (48 * c + 32 * s), SRC_H / 2.0f / (48 * s + 32 * c));
+    cs = gx / m * p * 65536;
+    ss = gy / m * p * 65536;
   }
   for (int oy = 0; oy < 64; oy++) {
     int32_t u = (-95 * cs + (2 * oy - 63) * ss) / 2 + (SRC_W << 15);  // pixel centres
@@ -217,7 +220,11 @@ void loop() {
   if (!asleep) {
     int32_t shown = decoded - 1;
     if (pressed & TSButtonLowerRight) paused = !paused;
-#ifndef BLE_STREAM  // seeking needs the whole video on the board
+#ifdef BLE_STREAM  // the board holds only the next few seconds, so stream.py does the seeking
+    if (pressed & TSButtonUpperRight) bleSeek(1);
+    if (pressed & TSButtonUpperLeft) bleSeek(2);
+    if (pressed & TSButtonLowerLeft) bleSeek(3);
+#else
     if (pressed & (TSButtonUpperRight | TSButtonUpperLeft | TSButtonLowerLeft)) {
       if (pressed & TSButtonUpperRight) seekTo(shown + SEEK_FRAMES);
       if (pressed & TSButtonUpperLeft) seekTo(shown - SEEK_FRAMES);
@@ -249,7 +256,7 @@ void loop() {
 
 #ifdef BLE_STREAM
   if (!bleShowWaiting()) return;
-  if (!paused) streamStep();  // nothing new yet: show the same frame again
+  if (!paused || seekState) streamStep();  // a seek shows its frame even when paused
 #else
   if (!paused) {
     if (decoded == FRAME_COUNT) rewindVideo();  // loop

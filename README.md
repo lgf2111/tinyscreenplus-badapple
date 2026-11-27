@@ -2,7 +2,7 @@
 
 Bad Apple!! on a TinyCircuits TinyScreen+ (SAMD21, 96x64 SSD1331 OLED), with two ways to flash it:
 standalone from flash, or streamed over Bluetooth from a computer.
-With the Accelerometer TinyShield (BMA253) stacked on, the picture stays level with the ground however you hold the board.
+With the Accelerometer TinyShield (BMA253) stacked on, the picture stays level with the ground however you hold the board, and always fills the screen.
 
 ## Play it (`badapple/`)
 
@@ -34,17 +34,18 @@ uv run stream.py
 
 The board shows "Waiting for stream.py" until a computer connects, then plays as frames arrive. It advertises as `BadApple`, using the Nordic UART service.
 Each frame is sent as a 2-byte length followed by its bits. The board reports how many bytes it has received and played, so the computer keeps at most 200 bytes in flight and never gets more than 4 KB ahead.
+A skip button press goes out in the same report; the board drops what it still holds until a 0xFFFE marker, followed by the target frame coded from a blank picture (at most 190 bytes).
 The video needs about 1 KB/s on average; the largest frame is 256 bytes.
 For sound, give it the video you converted: `uv run stream.py --audio VIDEO` (needs ffmpeg). The computer plays the soundtrack in step with the frame the board reports, so it pauses, waits and loops with the board.
 On macOS, run `stream.py` from Terminal; the first time, macOS asks to let Terminal use Bluetooth.
-Play/pause, double-tap, face-down sleep and leveling work the same; the skip and restart buttons do nothing when streaming, because the board doesn't hold the whole video.
+All the controls work the same. The board holds only the next few seconds, so for skip and restart it tells `stream.py`, which sends the new spot's whole picture and carries on from there.
 
 ### Playback
 
-The whole 3:39 video, 3286 frames at 56x42 and 15 fps. It loops forever. No sound: the board has no speaker.
+The whole 3:39 video, 3286 frames at 56x42 and 15 fps. It loops forever. The board has no speaker; for sound, stream it over Bluetooth with `--audio` (Option 2).
 
 The video is rotated every frame to match gravity, so its top always points up, at any angle.
-It is drawn about 51x38 on screen: small enough that its diagonal fits the 64 px screen height, so it never clips or changes size as it turns.
+It is zoomed just enough at each angle that it covers every pixel of the screen, keeping its 4:3 shape: 1.71x upright and upside down (4 px cut off at the top and bottom), 2.29x sideways, up to 2.75x at the steepest tilt.
 Lying flat, gravity gives no direction, so it keeps the last angle.
 Written for the accelerometer shield; not tested without it.
 
@@ -66,7 +67,7 @@ Seeking back restarts from the nearest snapshot: 69 ms in the worst case, agains
 
 How it fits in 248 KB of flash: each 1-bit frame is XORed with the previous one, and the runs of unchanged and changed pixels are Exp-Golomb coded (k=4 and k=1).
 That makes the video 219 KB, about 66 bytes per frame (1 bit per pixel would be 294 bytes). The sketch is 244 KB in total.
-Reading the accelerometer, decoding and drawing the rotated frame take at most 5.8 ms (measured), well inside the 66 ms a frame lasts at 15 fps.
+Reading the accelerometer, decoding and drawing a frame took at most 5.8 ms (measured before the zoom was added, which costs one square root per frame), well inside the 66 ms a frame lasts at 15 fps.
 
 Size options measured on this video (the free flash is about 225 KB):
 

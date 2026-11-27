@@ -2,7 +2,9 @@
 // Streaming over the ST BLE TinyShield (BlueNRG-MS, TinyCircuits STBLE library).
 // stream.py writes to the Nordic UART service: per frame a 2-byte little-endian length, then that
 // frame's bits exactly as in frames.h. Length 0xFFFF clears the picture (sent when the video loops).
-// The board notifies how many bytes it has received and used (see bleReport).
+// The board notifies how many bytes it has received and used, and seek button presses (see bleReport).
+// To seek, stream.py sends length 0xFFFE, then the target frame drawn from a blank picture; the board
+// drops everything it gets between the press and that marker.
 #define RING 4096  // must match stream.py
 uint8_t ring[RING];
 uint32_t rxBytes, usedBytes;  // counted from the start of the connection
@@ -40,11 +42,25 @@ void bleSetup() {
 // Tell stream.py how many bytes arrived and how many were played. It keeps only a few packets in
 // flight past the received count, so they always fit in the library's event pool (patch_stble.py).
 uint32_t ackedRx;
+uint8_t seekSeq, seekKind;  // seekSeq counts presses; seekKind: 1 forward 5 s, 2 back 5 s, 3 restart
+uint8_t seekState;          // 1: dropping data until the 0xFFFE marker, 2: marker seen, drawing the frame
 void bleReport() {
   HCI_Process();  // sending a command discards queued events to make room, so take our data first
-  uint32_t r[2] = {rxBytes, usedBytes};
+  uint8_t r[10];
+  memcpy(r, &rxBytes, 4);
+  memcpy(r + 4, &usedBytes, 4);
+  r[8] = seekSeq;
+  r[9] = seekKind;
   ackedRx = rxBytes;
-  aci_gatt_update_char_value(uartServ, uartTx, 0, 8, (uint8_t *)r);
+  aci_gatt_update_char_value(uartServ, uartTx, 0, sizeof(r), r);
+}
+
+void bleSeek(uint8_t kind) {
+  if (!bleConnected) return;
+  seekKind = kind;
+  seekSeq++;
+  seekState = 1;
+  bleReport();
 }
 
 void bleLoop() {
@@ -88,6 +104,20 @@ void streamStep() {
   for (;;) {
     if (rxBytes - usedBytes < 2) return;
     uint16_t len = ringAt(usedBytes) | ringAt(usedBytes + 1) << 8;
+    if (len == 0xFFFE) {  // seek marker: the next frame is drawn from a blank picture
+      usedBytes += 2;
+      if (seekState == 1) seekState = 2;
+      rewindVideo();
+      continue;
+    }
+    if (seekState == 1) {  // sent before the seek: skip without drawing
+      uint32_t n = len == 0xFFFF ? 2 : 2u + len;
+      if (len != 0xFFFF && len > sizeof(frameBuf)) n = rxBytes - usedBytes;
+      if (rxBytes - usedBytes < n) return;
+      usedBytes += n;
+      bleReport();  // frees ring space at once, so stream.py can send the marker
+      continue;
+    }
     if (len == 0xFFFF) {
       usedBytes += 2;
       rewindVideo();
@@ -105,6 +135,7 @@ void streamStep() {
     bitEnd = len * 8;
     decodeFrame();
     decoded++;
+    if (seekState == 2) seekState = 0;
     bleReport();
     return;
   }
@@ -122,6 +153,7 @@ void HCI_Event_CB(void *pckt) {
     if (meta->subevent == EVT_LE_CONN_COMPLETE) {
       bleConnected = true;
       rxBytes = usedBytes = ackedRx = 0;
+      seekSeq = seekState = 0;
       rewindVideo();
     }
   } else if (ev->evt == EVT_VENDOR) {
