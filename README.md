@@ -22,19 +22,18 @@ arduino-cli compile -b TinyCircuits:samd:tinyscreen -u -p <port> badapple
 
 Needs the ST BLE TinyShield (ASD2116) stacked on. The board stores no video (the sketch is 30 KB); `stream.py` on a computer sends the same compressed frames as it plays.
 
-The BLE library isn't in the Arduino library manager. Unzip TinyCircuits' [`examples/STBLE.zip`](https://github.com/TinyCircuits/TinyCircuits-TinyShield-BLE-ASD2116/tree/master/examples) into your Arduino `libraries` folder, then:
+The BLE library isn't in the Arduino library manager. Unzip TinyCircuits' [`examples/STBLE.zip`](https://github.com/TinyCircuits/TinyCircuits-TinyShield-BLE-ASD2116/tree/master/examples) into your Arduino `libraries` folder and fix it with `patch_stble.py` (as shipped, it freezes when a computer connects and loses incoming data). Then (with [uv](https://docs.astral.sh/uv/), which installs `stream.py`'s one dependency, bleak, by itself):
 
 ```bash
+python3 patch_stble.py
 arduino-cli compile -b TinyCircuits:samd:tinyscreen --build-property "compiler.cpp.extra_flags=-DBLE_STREAM" -u -p <port> badapple
-python3 -m venv .venv
-.venv/bin/pip install bleak
-.venv/bin/python stream.py
+uv run stream.py
 ```
 
 (In the Arduino IDE, uncomment `#define BLE_STREAM` at the top of `badapple.ino` instead of passing the flag.)
 
 The board shows "Waiting for stream.py" until a computer connects, then plays as frames arrive. It advertises as `BadApple`, using the Nordic UART service.
-Each frame is sent as a 2-byte length followed by its bits. The board reports how much it has played, so the computer never sends more than 4 KB ahead.
+Each frame is sent as a 2-byte length followed by its bits. The board reports how many bytes it has received and played, so the computer keeps at most 200 bytes in flight and never gets more than 4 KB ahead.
 The video needs about 1 KB/s on average; the largest frame is 256 bytes.
 On macOS, run `stream.py` from Terminal; the first time, macOS asks to let Terminal use Bluetooth.
 Play/pause, double-tap, face-down sleep and leveling work the same; the skip and restart buttons do nothing when streaming, because the board doesn't hold the whole video.

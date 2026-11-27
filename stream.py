@@ -1,13 +1,17 @@
-#!/usr/bin/env python3
+#!/usr/bin/env -S uv run --script
+# /// script
+# dependencies = ["bleak"]
+# ///
 """Stream badapple/frames.h over Bluetooth to a TinyScreen+ running the BLE_STREAM build.
 
-usage: python3 stream.py [--frames badapple/frames.h]
-Needs: pip install bleak. Loops the video until you press Ctrl+C.
+usage: uv run stream.py [--frames badapple/frames.h]
+Loops the video until you press Ctrl+C.
 """
 import argparse, asyncio, bisect, re, time
 from bleak import BleakClient, BleakScanner
 
 RING, FRAME_MAX = 4096, 1024  # must match ble.ino
+IN_FLIGHT = 200  # bytes sent but not yet received: 10 packets, under the board's 16-event pool
 TO_BOARD = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 FROM_BOARD = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
 
@@ -56,14 +60,14 @@ async def main():
     if not dev:
         raise SystemExit("BadApple not found: is the BLE_STREAM build flashed and the board on?")
     async with BleakClient(dev) as c:
-        used, sent, moved = 0, 0, asyncio.Event()
+        got, used, sent, moved = 0, 0, 0, asyncio.Event()
 
-        def on_used(_, b):  # board reports bytes it has played
-            nonlocal used
-            used = int.from_bytes(b, "little")
+        def on_report(_, b):  # board reports bytes it has received and bytes it has played
+            nonlocal got, used
+            got, used = int.from_bytes(b[:4], "little"), int.from_bytes(b[4:8], "little")
             moved.set()
 
-        await c.start_notify(FROM_BOARD, on_used)
+        await c.start_notify(FROM_BOARD, on_report)
         print("Connected, streaming. Ctrl+C to stop.")
         t0, ends = time.time(), []  # stream offset where each sent frame ends
         while True:
@@ -73,8 +77,12 @@ async def main():
                     moved.clear()
                     await moved.wait()
                 for j in range(0, len(pkt), 20):
-                    await c.write_gatt_char(TO_BOARD, pkt[j:j + 20], response=False)
-                sent += len(pkt)
+                    chunk = pkt[j:j + 20]
+                    while sent + len(chunk) - got > IN_FLIGHT:
+                        moved.clear()
+                        await moved.wait()
+                    await c.write_gatt_char(TO_BOARD, chunk, response=False)
+                    sent += len(chunk)
                 if f is not None:
                     ends.append((sent, i))
                 if time.time() - t0 >= 5:

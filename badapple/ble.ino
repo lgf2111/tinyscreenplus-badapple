@@ -2,8 +2,7 @@
 // Streaming over the ST BLE TinyShield (BlueNRG-MS, TinyCircuits STBLE library).
 // stream.py writes to the Nordic UART service: per frame a 2-byte little-endian length, then that
 // frame's bits exactly as in frames.h. Length 0xFFFF clears the picture (sent when the video loops).
-// After each frame the board notifies how many bytes it has used, so stream.py never sends more
-// than RING bytes ahead.
+// The board notifies how many bytes it has received and used (see bleReport).
 #define RING 4096  // must match stream.py
 uint8_t ring[RING];
 uint32_t rxBytes, usedBytes;  // counted from the start of the connection
@@ -38,8 +37,19 @@ void bleSetup() {
   aci_hal_set_tx_power_level(1, 3);  // +4 dBm
 }
 
+// Tell stream.py how many bytes arrived and how many were played. It keeps only a few packets in
+// flight past the received count, so they always fit in the library's event pool (patch_stble.py).
+uint32_t ackedRx;
+void bleReport() {
+  HCI_Process();  // sending a command discards queued events to make room, so take our data first
+  uint32_t r[2] = {rxBytes, usedBytes};
+  ackedRx = rxBytes;
+  aci_gatt_update_char_value(uartServ, uartTx, 0, 8, (uint8_t *)r);
+}
+
 void bleLoop() {
   HCI_Process();
+  if (bleConnected && rxBytes - ackedRx >= 100) bleReport();  // let stream.py send more
   if (bleAdvertise) {
     bleAdvertise = false;
     const char name[] = {AD_TYPE_COMPLETE_LOCAL_NAME, 'B', 'a', 'd', 'A', 'p', 'p', 'l', 'e'};
@@ -95,7 +105,7 @@ void streamStep() {
     bitEnd = len * 8;
     decodeFrame();
     decoded++;
-    aci_gatt_update_char_value(uartServ, uartTx, 0, 4, (uint8_t *)&usedBytes);
+    bleReport();
     return;
   }
 }
@@ -111,7 +121,7 @@ void HCI_Event_CB(void *pckt) {
     evt_le_meta_event *meta = (evt_le_meta_event *)ev->data;
     if (meta->subevent == EVT_LE_CONN_COMPLETE) {
       bleConnected = true;
-      rxBytes = usedBytes = 0;
+      rxBytes = usedBytes = ackedRx = 0;
       rewindVideo();
     }
   } else if (ev->evt == EVT_VENDOR) {
