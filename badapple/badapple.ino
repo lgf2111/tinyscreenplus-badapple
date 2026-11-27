@@ -1,8 +1,14 @@
 // Bad Apple!! player for TinyScreen+. Frame data comes from convert.py (see frames.h).
+// Two builds: standalone (default) plays frames.h from flash. With BLE_STREAM defined it takes the
+// same frames over Bluetooth from stream.py instead (needs the ST BLE TinyShield; see ble.ino).
+// #define BLE_STREAM
 #include <SPI.h>
 #include <Wire.h>
 #include <TinyScreen.h>
 #include "frames.h"
+#ifdef BLE_STREAM
+#include <STBLE.h>  // here, not in ble.ino, so it comes before Arduino's generated prototypes
+#endif
 
 // Accelerometer TinyShield: BMA253 at 0x18, 1024 counts per g. Measured on this board:
 // +x points to the top of the screen, +y to the right, +z into the screen.
@@ -12,10 +18,16 @@
 TinyScreen display = TinyScreen(TinyScreenPlus);
 uint8_t fb[SRC_W * SRC_H];  // current frame, 0/1 per pixel
 uint8_t out[96 * 64];       // 8-bit color frame sent by DMA
-uint32_t bitPos;
+#ifdef BLE_STREAM
+const uint8_t *bits;  // points at each received frame
+#else
+const uint8_t *bits = frameData;
+#endif
+uint32_t bitPos, bitEnd = 0xFFFFFFFF;
 
 static inline uint8_t readBit() {
-  uint8_t v = frameData[bitPos >> 3] >> (7 - (bitPos & 7)) & 1;
+  if (bitPos >= bitEnd) return 1;  // damaged streamed frame: end runs instead of reading past it
+  uint8_t v = bits[bitPos >> 3] >> (7 - (bitPos & 7)) & 1;
   bitPos++;
   return v;
 }
@@ -34,7 +46,7 @@ static void decodeFrame() {
   uint8_t cur = 0;
   while (pos < sizeof(fb)) {
     uint32_t run = readExpGolomb(cur ? K1 : K0);
-    if (cur) for (uint32_t i = pos; i < pos + run; i++) fb[i] ^= 1;
+    if (cur) for (uint32_t i = pos; i < pos + run && i < sizeof(fb); i++) fb[i] ^= 1;
     pos += run;
     cur ^= 1;
   }
@@ -168,11 +180,17 @@ void setup() {
   accWrite(0x16, 0x10);  // enable double-tap detection
   analogReadResolution(12);
   rewindVideo();
+#ifdef BLE_STREAM
+  bleSetup();
+#endif
 }
 
 // Lower right: play/pause. Upper right / upper left: skip 5 s forward / back. Lower left: restart.
 // Double-tap the case: play/pause. Face down: screen off and paused until turned back up.
 void loop() {
+#ifdef BLE_STREAM
+  bleLoop();
+#endif
   static bool paused, asleep;
   static uint8_t lastButtons, faceDownTicks;
   static uint32_t next = micros(), lastPoll, lastPressMs = -10000, tapMs;
@@ -199,12 +217,14 @@ void loop() {
   if (!asleep) {
     int32_t shown = decoded - 1;
     if (pressed & TSButtonLowerRight) paused = !paused;
+#ifndef BLE_STREAM  // seeking needs the whole video on the board
     if (pressed & (TSButtonUpperRight | TSButtonUpperLeft | TSButtonLowerLeft)) {
       if (pressed & TSButtonUpperRight) seekTo(shown + SEEK_FRAMES);
       if (pressed & TSButtonUpperLeft) seekTo(shown - SEEK_FRAMES);
       if (pressed & TSButtonLowerLeft) seekTo(0);
       sendFrame(paused);
     }
+#endif
     if (pressed & TSButtonLowerRight) sendFrame(paused);  // show or clear the overlay now
   }
 
@@ -227,9 +247,14 @@ void loop() {
   }
   if (asleep) return;
 
+#ifdef BLE_STREAM
+  if (!bleShowWaiting()) return;
+  if (!paused) streamStep();  // nothing new yet: show the same frame again
+#else
   if (!paused) {
     if (decoded == FRAME_COUNT) rewindVideo();  // loop
     step();
   }
+#endif
   sendFrame(paused);  // also redraws a paused frame so it stays level as the board turns
 }

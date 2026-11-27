@@ -1,14 +1,45 @@
 # tinyscreenplus-badapple
 
-Bad Apple!! on a TinyCircuits TinyScreen+ (SAMD21, 96x64 SSD1331 OLED), played standalone from flash.
+Bad Apple!! on a TinyCircuits TinyScreen+ (SAMD21, 96x64 SSD1331 OLED), with two ways to flash it:
+standalone from flash, or streamed over Bluetooth from a computer.
 With the Accelerometer TinyShield (BMA253) stacked on, the picture stays level with the ground however you hold the board.
 
 ## Play it (`badapple/`)
 
 ```bash
 arduino-cli lib install TinyScreen
+```
+
+### Option 1: standalone
+
+The video is stored in the board's flash and plays by itself, no computer needed.
+
+```bash
 arduino-cli compile -b TinyCircuits:samd:tinyscreen -u -p <port> badapple
 ```
+
+### Option 2: stream over Bluetooth
+
+Needs the ST BLE TinyShield (ASD2116) stacked on. The board stores no video (the sketch is 30 KB); `stream.py` on a computer sends the same compressed frames as it plays.
+
+The BLE library isn't in the Arduino library manager. Unzip TinyCircuits' [`examples/STBLE.zip`](https://github.com/TinyCircuits/TinyCircuits-TinyShield-BLE-ASD2116/tree/master/examples) into your Arduino `libraries` folder, then:
+
+```bash
+arduino-cli compile -b TinyCircuits:samd:tinyscreen --build-property "compiler.cpp.extra_flags=-DBLE_STREAM" -u -p <port> badapple
+python3 -m venv .venv
+.venv/bin/pip install bleak
+.venv/bin/python stream.py
+```
+
+(In the Arduino IDE, uncomment `#define BLE_STREAM` at the top of `badapple.ino` instead of passing the flag.)
+
+The board shows "Waiting for stream.py" until a computer connects, then plays as frames arrive. It advertises as `BadApple`, using the Nordic UART service.
+Each frame is sent as a 2-byte length followed by its bits. The board reports how much it has played, so the computer never sends more than 4 KB ahead.
+The video needs about 1 KB/s on average; the largest frame is 256 bytes.
+On macOS, run `stream.py` from Terminal; the first time, macOS asks to let Terminal use Bluetooth.
+Play/pause, double-tap, face-down sleep and leveling work the same; the skip and restart buttons do nothing when streaming, because the board doesn't hold the whole video.
+
+### Playback
 
 The whole 3:39 video, 3286 frames at 56x42 and 15 fps. It loops forever. No sound: the board has no speaker.
 
@@ -17,7 +48,7 @@ It is drawn about 51x38 on screen: small enough that its diagonal fits the 64 px
 Lying flat, gravity gives no direction, so it keeps the last angle.
 Written for the accelerometer shield; not tested without it.
 
-### Buttons
+### Controls
 
 | Button | Action |
 |--------|--------|
@@ -35,7 +66,7 @@ Seeking back restarts from the nearest snapshot: 69 ms in the worst case, agains
 
 How it fits in 248 KB of flash: each 1-bit frame is XORed with the previous one, and the runs of unchanged and changed pixels are Exp-Golomb coded (k=4 and k=1).
 That makes the video 219 KB, about 66 bytes per frame (1 bit per pixel would be 294 bytes). The sketch is 244 KB in total.
-Reading the accelerometer, decoding and drawing the rotated frame take at most 5.4 ms (measured), well inside the 66 ms a frame lasts at 15 fps.
+Reading the accelerometer, decoding and drawing the rotated frame take at most 5.8 ms (measured), well inside the 66 ms a frame lasts at 15 fps.
 
 Size options measured on this video (the free flash is about 225 KB):
 
