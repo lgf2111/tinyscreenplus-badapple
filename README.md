@@ -1,8 +1,47 @@
 # tinyscreenplus-badapple
 
-Bad Apple!! on a TinyCircuits TinyScreen+ (SAMD21, 96x64 SSD1331 OLED). Step one: find the fastest frame rate the board can push.
+Bad Apple!! on a TinyCircuits TinyScreen+ (SAMD21, 96x64 SSD1331 OLED), played standalone from flash.
+
+## Play it (`badapple/`)
+
+```bash
+arduino-cli lib install TinyScreen
+arduino-cli compile -b TinyCircuits:samd:tinyscreen -u -p <port> badapple
+```
+
+The whole 3:39 video, 3286 frames at 56x42 and 15 fps, scaled to 85x64 on screen (4:3, thin side bars). It loops forever. No sound: the board has no speaker.
+
+How it fits in 248 KB of flash: each 1-bit frame is XORed with the previous one, and the runs of unchanged and changed pixels are Exp-Golomb coded (k=4 and k=1).
+That makes the video 219 KB, about 66 bytes per frame (1 bit per pixel would be 294 bytes). The sketch is 235 KB in total.
+Decoding and drawing take about 15 ms per frame, well inside the 66 ms a frame lasts at 15 fps.
+
+Size options measured on this video (the free flash is about 225 KB):
+
+| Resolution | FPS | Size |
+|-----------|-----|------|
+| 48x36 | 15 | 167 KB |
+| **56x42** | **15** | **219 KB** |
+| 60x45 | 15 | 245 KB, too big |
+| 64x48 | 15 | 272 KB, too big |
+| 48x36 | 30 | 247 KB, too big |
+
+### Re-encode from your own copy
+
+```bash
+python3 convert.py path/to/badapple.mp4 --w 56 --h 42 --fps 15
+```
+
+This writes `badapple/frames.h` and stops with an error if decoding the result doesn't give back every frame exactly. It needs ffmpeg.
+
+## Credits
+
+The Bad Apple!! PV shadow-art video was made by Anira; the song is Alstroemeria Records' arrangement of a Touhou Project tune by ZUN.
+`badapple/frames.h` is a heavily downscaled 1-bit version of that video. All rights belong to its creators.
+
 
 ## Max FPS benchmark (`fps_bench/`)
+
+The first step: find the fastest frame rate the board can push.
 
 Full 96x64 frames in 8-bit color (6144 bytes each), sent by DMA, alternating black and white, timed over 3 s:
 
