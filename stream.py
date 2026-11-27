@@ -83,21 +83,45 @@ def bgr233(c):  # the display's 8-bit colour: bbbgggrr
     return (c & 3) * 255 // 3, (c >> 2 & 7) * 255 // 7, (c >> 5) * 255 // 7
 
 
+SCALE, BODY, SCREEN_AT = 4, (480, 340), (48, 32)  # drawn model: screen pixel size, case size, screen offset
+BUTTONS_AT = {1 << 1: (0, 0.3), 1 << 2: (1, 0.3), 1 << 0: (0, 0.7), 1 << 3: (1, 0.7)}  # bit: (side, height)
+
+
+def draw_board(pygame, screen, lit):
+    """The board seen from the front, upright, with screen (96x64 surface) in it and lit buttons brighter."""
+    bw, bh = BODY
+    surf = pygame.Surface((bw + 16, bh), pygame.SRCALPHA)
+    for bit, (side, y) in BUTTONS_AT.items():  # buttons stick out of the left and right edges
+        r = pygame.Rect(0 if side == 0 else bw + 4, int(bh * y) - 22, 12, 44)
+        pygame.draw.rect(surf, (235, 235, 240) if bit in lit else (120, 120, 128), r, border_radius=4)
+    pygame.draw.rect(surf, (40, 40, 46), (8, 0, bw, bh), border_radius=28)  # case
+    sx, sy = SCREEN_AT
+    pygame.draw.rect(surf, (8, 8, 10), (8 + sx - 10, sy - 10, 96 * SCALE + 20, 64 * SCALE + 20), border_radius=8)
+    surf.blit(pygame.transform.scale(screen, (96 * SCALE, 64 * SCALE)), (8 + sx, sy))
+    font = pygame.font.SysFont(None, 22)
+    label = font.render("TinyScreen+", True, (150, 150, 160))
+    surf.blit(label, (8 + (bw - label.get_width()) // 2, sy + 64 * SCALE + 18))
+    return surf
+
+
 def mirror(conn):
-    """Redraw the board's 96x64 screen in a window, as badapple.ino's render() and pause overlay do.
+    """Draw the board in a window, tilted as the board is, with its screen drawn as badapple.ino's
+    render() and pause overlay do.
     Runs in its own process: on macOS, pygame in the same process stops Bluetooth from working."""
     import pygame
     pygame.init()
-    win = pygame.display.set_mode((96 * 6, 64 * 6))
+    side = int(np.hypot(BODY[0] + 16, BODY[1])) + 20  # room for the board at any angle
+    win = pygame.display.set_mode((side, side))
     pygame.display.set_caption("TinyScreen+  (space play/pause, \u2190 \u2192 5 s, R restart)")
     oy, ox = np.mgrid[0:64, 0:96]
-    cs, ss = None, 0
+    cs, ss, angle, lit = None, 0, 0.0, {}  # lit: button bit -> when a key pressed it
     while True:
         for e in pygame.event.get():
             if e.type == pygame.QUIT:
                 return
             if e.type == pygame.KEYDOWN and pygame.key.name(e.key) in KEYS:
                 conn.send(KEYS[pygame.key.name(e.key)])
+                lit[KEYS[pygame.key.name(e.key)]] = time.monotonic()
         if not conn.poll(1 / 30):
             continue
         while conn.poll():  # only the latest state matters
@@ -110,6 +134,7 @@ def mirror(conn):
             c, s_ = abs(gx) / m, abs(gy) / m
             p = min(w / 2 / (48 * c + 32 * s_), h / 2 / (48 * s_ + 32 * c))
             cs, ss = int(gx / m * p * 65536), int(gy / m * p * 65536)
+            angle = np.degrees(np.arctan2(gy, gx))  # board's top is this far anticlockwise from up
         u = np.trunc((-95 * cs + (2 * oy - 63) * ss) / 2).astype(np.int64) + (w << 15) + ox * cs  # C rounds to 0
         v = np.trunc(((2 * oy - 63) * cs + 95 * ss) / 2).astype(np.int64) + (h << 15) - ox * ss
         sx, sy = u >> 16, v >> 16
@@ -123,7 +148,12 @@ def mirror(conn):
                                       (92, 5, 2, 4, 0x92), (77, 4, 14, 6, 0x00),
                                       (77, 4, battery, 6, 0x1C if battery > 3 else 0xE0)]:
                 img[y:y + rh, x:x + rw] = bgr233(col)
-        win.blit(pygame.transform.scale(pygame.surfarray.make_surface(img.swapaxes(0, 1)), win.get_size()), (0, 0))
+        now = time.monotonic()
+        board = draw_board(pygame, pygame.surfarray.make_surface(img.swapaxes(0, 1)),
+                           {b for b, t in lit.items() if now - t < 0.15})
+        board = pygame.transform.rotozoom(board, angle, 1)
+        win.fill((214, 216, 222))
+        win.blit(board, board.get_rect(center=(side // 2, side // 2)))
         pygame.display.flip()
 
 

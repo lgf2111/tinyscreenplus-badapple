@@ -37,8 +37,8 @@ Each frame is sent as a 2-byte length followed by its bits. The board reports ho
 A skip button press goes out in the same report; the board drops what it still holds until a 0xFFFE marker, followed by the target frame coded from a blank picture (at most 190 bytes).
 The video needs about 1 KB/s on average; the largest frame is 256 bytes.
 For sound, give it the video you converted: `uv run stream.py --audio VIDEO` (needs ffmpeg). The computer plays the soundtrack in step with the frame the board reports, so it pauses, waits and loops with the board.
-A window on the computer mirrors the board's screen, drawn the same way from the frame, tilt and pause state the board reports; closing it stops the stream.
-With the window in front, space plays/pauses, the left and right arrows skip 5 s and R restarts, the same as the board's buttons.
+A window on the computer shows a drawing of the board, tilted as the board is, with its screen drawn the same way from the frame, tilt and pause state the board reports; closing it stops the stream.
+With the window in front, space plays/pauses, the left and right arrows skip 5 s and R restarts, the same as the board's buttons, which light up in the drawing.
 If the board restarts or goes out of range, `stream.py` reconnects by itself and carries on from the frame it was showing.
 On macOS, run `stream.py` from Terminal; the first time, macOS asks to let Terminal use Bluetooth.
 All the controls work the same. The board holds only the next few seconds, so for skip and restart it tells `stream.py`, which sends the new spot's whole picture and carries on from there.
