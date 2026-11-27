@@ -11,6 +11,18 @@ arduino-cli compile -b TinyCircuits:samd:tinyscreen -u -p <port> badapple
 
 The whole 3:39 video, 3286 frames at 56x42 and 15 fps, scaled to 85x64 on screen (4:3, thin side bars). It loops forever. No sound: the board has no speaker.
 
+### Buttons
+
+| Button | Action |
+|--------|--------|
+| Lower right | Play / pause |
+| Upper right | Skip forward 5 s |
+| Upper left | Skip back 5 s |
+| Lower left | Restart |
+
+Each frame only stores what changed from the one before, so playing saves a 294-byte snapshot every 10 s of video (6.5 KB RAM in total).
+Seeking back restarts from the nearest snapshot: 69 ms in the worst case, against 2.1 s when it had to decode again from the start.
+
 How it fits in 248 KB of flash: each 1-bit frame is XORed with the previous one, and the runs of unchanged and changed pixels are Exp-Golomb coded (k=4 and k=1).
 That makes the video 219 KB, about 66 bytes per frame (1 bit per pixel would be 294 bytes). The sketch is 235 KB in total.
 Decoding and drawing take about 15 ms per frame, well inside the 66 ms a frame lasts at 15 fps.

@@ -46,29 +46,96 @@ static void render() {
   }
 }
 
+static void sendFrame() {
+  while (!display.getReadyStatusDMA());  // out is still being sent
+  display.endTransfer();
+  render();
+  display.goTo(0, 0);
+  display.startData();
+  display.writeBufferDMA(out, sizeof(out));
+}
+
+#define SEEK_FRAMES (5 * 1000000 / FRAME_US)  // 5 seconds
+uint32_t decoded;  // frames applied to fb; fb shows frame decoded-1
+
+static void rewindVideo() {
+  bitPos = 0;
+  decoded = 0;
+  memset(fb, 0, sizeof(fb));
+}
+
+// Frames are deltas, so seeking back restarts from a snapshot of fb saved every 10 s during playback.
+#define CK_EVERY 150
+#define CK_COUNT (FRAME_COUNT / CK_EVERY + 1)
+uint8_t ckFb[CK_COUNT][(sizeof(fb) + 7) / 8];  // 1 bit per pixel
+uint32_t ckBit[CK_COUNT];                     // 0 = not saved yet
+
+static void step() {
+  decodeFrame();
+  decoded++;
+  uint32_t c = decoded / CK_EVERY;
+  if (decoded % CK_EVERY == 0 && c < CK_COUNT && !ckBit[c]) {
+    memset(ckFb[c], 0, sizeof(ckFb[c]));
+    for (uint32_t i = 0; i < sizeof(fb); i++) ckFb[c][i >> 3] |= fb[i] << (i & 7);
+    ckBit[c] = bitPos;
+  }
+}
+
+static void seekTo(int32_t target) {
+  target = constrain(target, 0, FRAME_COUNT - 1);
+  if (target < (int32_t)decoded - 1) {
+    uint32_t c = target / CK_EVERY;
+    while (c && !ckBit[c]) c--;
+    if (c) {
+      for (uint32_t i = 0; i < sizeof(fb); i++) fb[i] = ckFb[c][i >> 3] >> (i & 7) & 1;
+      bitPos = ckBit[c];
+      decoded = c * CK_EVERY;
+    } else {
+      rewindVideo();
+    }
+  }
+  while ((int32_t)decoded <= target) step();
+}
+
 void setup() {
   display.begin();
   display.setBitDepth(TSBitDepth8);
   display.setBrightness(15);
   display.initDMA();
+  memset(out, 0, sizeof(out));
+  rewindVideo();
 }
 
+// Lower right: play/pause. Upper right / upper left: skip 5 s forward / back. Lower left: restart.
 void loop() {
-  bitPos = 0;
-  memset(fb, 0, sizeof(fb));
-  memset(out, 0, sizeof(out));
-  uint32_t next = micros();
-  for (uint32_t f = 0; f < FRAME_COUNT; f++) {
-    decodeFrame();
-    while (!display.getReadyStatusDMA());  // out is still being sent
-    display.endTransfer();
-    render();
-    while ((int32_t)(micros() - next) < 0);
-    next += FRAME_US;
-    display.goTo(0, 0);
-    display.startData();
-    display.writeBufferDMA(out, sizeof(out));
+  static bool paused;
+  static uint8_t lastButtons;
+  static uint32_t next = micros();
+  static uint32_t lastPoll;
+  uint8_t pressed = 0;
+  if (millis() - lastPoll >= 20) {  // sampling every 20 ms debounces the switches
+    lastPoll = millis();
+    uint8_t buttons = display.getButtons();
+    pressed = buttons & ~lastButtons;
+    lastButtons = buttons;
   }
-  while (!display.getReadyStatusDMA());
-  display.endTransfer();
+
+  int32_t shown = decoded - 1;
+  if (pressed & TSButtonLowerRight) paused = !paused;
+  if (pressed & (TSButtonUpperRight | TSButtonUpperLeft | TSButtonLowerLeft)) {
+    if (pressed & TSButtonUpperRight) seekTo(shown + SEEK_FRAMES);
+    if (pressed & TSButtonUpperLeft) seekTo(shown - SEEK_FRAMES);
+    if (pressed & TSButtonLowerLeft) seekTo(0);
+    sendFrame();
+    next = micros() + FRAME_US;
+  }
+  if (paused) {
+    next = micros() + FRAME_US;  // resume without rushing to catch up
+    return;
+  }
+  if ((int32_t)(micros() - next) < 0) return;
+  next += FRAME_US;
+  if (decoded == FRAME_COUNT) rewindVideo();  // loop
+  step();
+  sendFrame();
 }
