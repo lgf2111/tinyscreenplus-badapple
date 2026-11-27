@@ -18,6 +18,8 @@ The video is stored in the board's flash and plays by itself, no computer needed
 arduino-cli compile -b TinyCircuits:samd:tinyscreen -u -p <port> badapple
 ```
 
+It also beeps the tune, retro style, one note at a time, on a passive piezo buzzer wired between pin A0 and GND (no other parts). The first 15 s are kick-drum blips, then the melody follows the song until its music stops. The buzzer is quiet while paused or asleep.
+
 ### Option 2: stream over Bluetooth
 
 Needs the ST BLE TinyShield (ASD2116) stacked on. The board stores no video (the sketch is 30 KB); `stream.py` on a computer sends the same compressed frames as it plays.
@@ -45,7 +47,7 @@ All the controls work the same. The board holds only the next few seconds, so fo
 
 ### Playback
 
-The whole 3:39 video, 3286 frames at 56x42 and 15 fps. It loops forever. The board has no speaker; for sound, stream it over Bluetooth with `--audio` (Option 2).
+The whole 3:39 video, 3286 frames at 56x42 and 15 fps. It loops forever. Standalone, it beeps the tune on a buzzer on A0; for the real soundtrack, stream it over Bluetooth with `--audio` (Option 2).
 
 The video is rotated every frame to match gravity, so its top always points up, at any angle.
 It is zoomed just enough at each angle that it covers every pixel of the screen, keeping its 4:3 shape: 1.71x upright and upside down (4 px cut off at the top and bottom), 2.29x sideways, up to 2.75x at the steepest tilt.
@@ -89,6 +91,16 @@ python3 convert.py path/to/badapple.mp4 --w 56 --h 42 --fps 15
 ```
 
 This writes `badapple/frames.h` and stops with an error if decoding the result doesn't give back every frame exactly. It needs ffmpeg.
+
+### Change the tune
+
+`badapple/melody.mid` is the beeped tune in video time; edit it in any MIDI editor (one note at a time; where notes overlap, the later one plays), then make `badapple/melody.h` from it and flash again:
+
+```bash
+uv run melody.py badapple/melody.mid --preview beeps.wav
+```
+
+`--preview` writes the beeps as a WAV to listen to first. `arrange.py` made `melody.mid`: it lays a song sequence (the tune from [onlinesequencer.net/5246584](https://onlinesequencer.net/5246584), saved as MIDI) over the video's timing, plus the intro kicks and the outro riff (`uv run arrange.py SEQUENCE.mid`). `uv run melody.py VIDEO` instead pulls the sung melody out of the soundtrack, roughly.
 
 ## Credits
 

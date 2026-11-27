@@ -23,6 +23,8 @@ const uint8_t *bits;  // points at each received frame
 extern uint8_t seekState;  // in ble.ino
 #else
 const uint8_t *bits = frameData;
+#include "melody.h"  // from melody.py
+#define SPEAKER A0   // passive piezo buzzer between A0 and GND
 #endif
 uint32_t bitPos, bitEnd = 0xFFFFFFFF;
 
@@ -190,9 +192,23 @@ void setup() {
 #endif
 }
 
+bool paused, asleep;  // outside loop() so bleReport can send them
+#ifndef BLE_STREAM
+// Beep melody note i (two per frame, so quick notes fit); silent while paused or asleep.
+static void sound(uint32_t i) {
+  static uint8_t playing;
+  uint8_t n = paused || asleep ? 0 : melody[i % (2 * FRAME_COUNT)];
+  if (n == playing) return;
+  playing = n;
+  // MIDI note to Hz: octave 8 (C8..B8) halved per octave down; powf would not fit in flash
+  static const uint16_t top[12] = {4186, 4435, 4699, 4978, 5274, 5588, 5920, 6272, 6645, 7040, 7459, 7902};
+  if (n) tone(SPEAKER, top[n % 12] >> (8 - (n / 12 - 1)));
+  else noTone(SPEAKER);
+}
+#endif
+
 // Lower right: play/pause. Upper right / upper left: skip 5 s forward / back. Lower left: restart.
 // Double-tap the case: play/pause. Face down: screen off and paused until turned back up.
-bool paused, asleep;  // outside loop() so bleReport can send them
 void loop() {
 #ifdef BLE_STREAM
   bleLoop();
@@ -240,7 +256,13 @@ void loop() {
     if (pressed & TSButtonLowerRight) sendFrame(paused);  // show or clear the overlay now
   }
 
-  if ((int32_t)(micros() - next) < 0) return;
+  if ((int32_t)(micros() - next) < 0) {
+#ifndef BLE_STREAM
+    // second half of the frame on screen, decoded - 1
+    if ((int32_t)(micros() - next) >= -(int32_t)FRAME_US / 2) sound(2 * decoded + 2 * FRAME_COUNT - 1);
+#endif
+    return;
+  }
   next += FRAME_US;
   if ((int32_t)(micros() - next) > 0) next = micros();  // after a seek or sleep, don't rush to catch up
   readGravity();
@@ -257,6 +279,9 @@ void loop() {
     asleep = false;
     display.on();
   }
+#ifndef BLE_STREAM
+  sound(2 * decoded);  // first half of the frame about to be shown
+#endif
   if (asleep) return;
 
 #ifdef BLE_STREAM
