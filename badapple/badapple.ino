@@ -219,6 +219,9 @@ void loop() {
     tapMs = 0;
   }
 
+#ifdef BLE_STREAM
+  pressed |= bleCommand();  // buttons pressed in stream.py's window
+#endif
   if (!asleep) {
     int32_t shown = decoded - 1;
     if (pressed & TSButtonLowerRight) paused = !paused;

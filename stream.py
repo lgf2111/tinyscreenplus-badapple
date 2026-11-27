@@ -5,12 +5,15 @@
 """Stream badapple/frames.h over Bluetooth to a TinyScreen+ running the BLE_STREAM build.
 
 usage: uv run stream.py [--frames badapple/frames.h] [--audio VIDEO]
-Loops the video until you press Ctrl+C or close the window, which mirrors the board's screen. With --audio (the video convert.py was given; needs ffmpeg),
+Loops the video until you press Ctrl+C or close the window, which mirrors the board's screen and takes
+the board's controls as keys (space play/pause, arrows skip 5 s, R restart), and reconnects if the board
+drops out. With --audio (the video convert.py was given; needs ffmpeg),
 the computer plays its soundtrack in step with the frame the board is showing, pausing with it.
 """
 import argparse, asyncio, bisect, multiprocessing, re, subprocess, time
 import numpy as np, sounddevice as sd
 from bleak import BleakClient, BleakScanner
+from bleak.exc import BleakError
 
 SR = 48000
 
@@ -18,6 +21,8 @@ RING, FRAME_MAX = 4096, 1024  # must match ble.ino
 IN_FLIGHT = 200  # bytes sent but not yet received: 10 packets, under the board's 16-event pool
 TO_BOARD = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"
 FROM_BOARD = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"
+BUTTONS = "6e400004-b5a3-f393-e0a9-e50e24dcca9e"  # one byte of TinyScreen button bits
+KEYS = {"space": 1 << 3, "right": 1 << 2, "left": 1 << 1, "r": 1 << 0}  # play/pause, +5 s, -5 s, restart
 
 
 def keyframe(pic, k):
@@ -84,13 +89,15 @@ def mirror(conn):
     import pygame
     pygame.init()
     win = pygame.display.set_mode((96 * 6, 64 * 6))
-    pygame.display.set_caption("TinyScreen+")
+    pygame.display.set_caption("TinyScreen+  (space play/pause, \u2190 \u2192 5 s, R restart)")
     oy, ox = np.mgrid[0:64, 0:96]
     cs, ss = None, 0
     while True:
         for e in pygame.event.get():
             if e.type == pygame.QUIT:
                 return
+            if e.type == pygame.KEYDOWN and pygame.key.name(e.key) in KEYS:
+                conn.send(KEYS[pygame.key.name(e.key)])
         if not conn.poll(1 / 30):
             continue
         while conn.poll():  # only the latest state matters
@@ -120,13 +127,16 @@ def mirror(conn):
         pygame.display.flip()
 
 
-async def feed_mirror(state, quit):
-    """Start the mirror window and send it state() 30 times a second; quit() once it is closed."""
-    rx, tx = multiprocessing.Pipe(duplex=False)
-    proc = multiprocessing.Process(target=mirror, args=(rx,), daemon=True)
+async def feed_mirror(state, press, quit):
+    """Start the mirror window, send it state() 30 times a second and pass its key presses to
+    press(); quit() once it is closed."""
+    conn, child = multiprocessing.Pipe()
+    proc = multiprocessing.Process(target=mirror, args=(child,), daemon=True)
     proc.start()
     while proc.is_alive():
-        tx.send(state())
+        conn.send(state())
+        while conn.poll():
+            press(conn.recv())
         await asyncio.sleep(1 / 30)
     quit()
 
@@ -164,68 +174,92 @@ async def main():
     args = ap.parse_args()
     frames, keys, pics, frame_us = load(args.frames)
     seek_frames = 5_000_000 // frame_us
-    print(f"{len(frames)} frames, largest {max(map(len, frames))} bytes. Looking for BadApple...")
-    dev = await BleakScanner.find_device_by_name("BadApple", timeout=20)
-    if not dev:
-        raise SystemExit("BadApple not found: is the BLE_STREAM build flashed and the board on?")
-    async with BleakClient(dev) as c:
-        got, used, sent, moved = 0, 0, 0, asyncio.Event()
+    print(f"{len(frames)} frames, largest {max(map(len, frames))} bytes.")
+    moved = asyncio.Event()
+    client, lost = None, False
+    shown = (0, 0.0)  # frame the board shows (0: none yet), and when it got there
+    tilt = (1024, 0, 0, 0)  # board's gx, gy, flags (1 paused, 2 asleep), battery bar
+
+    def on_report(_, b):  # board reports bytes it has received and played, seek presses, tilt
+        nonlocal got, used, shown, seq, seek, tilt
+        got, used = int.from_bytes(b[:4], "little"), int.from_bytes(b[4:8], "little")
+        tilt = (int.from_bytes(b[10:12], "little", signed=True), int.from_bytes(b[12:14], "little", signed=True),
+                b[14], b[15])
+        if b[8] != seq:
+            seq, seek = b[8], b[9]
+        k = bisect.bisect_right(ends, (used, len(frames)))
+        if k and ends[k - 1][1] != shown[0]:
+            shown = (ends[k - 1][1], time.monotonic())
+        moved.set()
+
+    def on_lost(_):
+        nonlocal lost
+        lost = True
+        moved.set()
+
+    async def wait_while(busy):  # until the board reports progress; raises if the link dropped
+        while busy():
+            if lost:
+                raise BleakError("disconnected")
+            moved.clear()
+            await moved.wait()
+
+    def press(buttons):  # a key in the window: act as that board button
+        if client and not lost:
+            asyncio.create_task(client.write_gatt_char(BUTTONS, bytes([buttons]), response=False))
+
+    def board_time():  # the board holds each frame for one frame time, then waits for the next
+        f, t = shown
+        return None if not f else (f - 1) * frame_us / 1e6 + min(time.monotonic() - t, frame_us / 1e6)
+
+    audio = args.audio and play_audio(args.audio, board_time)
+    blank, me = np.zeros_like(pics[0]), asyncio.current_task()
+    screen = asyncio.create_task(
+        feed_mirror(lambda: (pics[shown[0] - 1] if shown[0] else blank, *tilt), press, me.cancel))
+    while True:  # reconnect whenever the board restarts or goes out of range
+        print("Looking for BadApple...")
+        dev = await BleakScanner.find_device_by_name("BadApple", timeout=20)
+        if not dev:
+            print("Not found yet: is the BLE_STREAM build flashed and the board on?")
+            continue
+        got = used = sent = seq = 0
         ends = []  # (stream offset where each sent frame ends, its number counting from 1)
-        shown = (0, 0.0)  # frame the board shows (0: none yet), and when it got there
-        seq, seek = 0, 0  # board's count of seek presses, and the latest press not yet handled
-        tilt = (1024, 0, 0, 0)  # board's gx, gy, flags (1 paused, 2 asleep), battery bar
-
-        def on_report(_, b):  # board reports bytes it has received and played, seek presses, tilt
-            nonlocal got, used, shown, seq, seek, tilt
-            got, used = int.from_bytes(b[:4], "little"), int.from_bytes(b[4:8], "little")
-            tilt = (int.from_bytes(b[10:12], "little", signed=True), int.from_bytes(b[12:14], "little", signed=True),
-                    b[14], b[15])
-            if b[8] != seq:
-                seq, seek = b[8], b[9]
-            k = bisect.bisect_right(ends, (used, len(frames)))
-            if k and ends[k - 1][1] != shown[0]:
-                shown = (ends[k - 1][1], time.monotonic())
-            moved.set()
-
-        def board_time():  # the board holds each frame for one frame time, then waits for the next
-            f, t = shown
-            return None if not f else (f - 1) * frame_us / 1e6 + min(time.monotonic() - t, frame_us / 1e6)
-
-        audio = args.audio and play_audio(args.audio, board_time)
-        blank, me = np.zeros_like(pics[0]), asyncio.current_task()
-        screen = asyncio.create_task(feed_mirror(lambda: (pics[shown[0] - 1] if shown[0] else blank, *tilt), me.cancel))
-        await c.start_notify(FROM_BOARD, on_report)
-        print("Connected, streaming. Ctrl+C to stop.")
-        t0 = time.time()
-        i = 0  # next frame to send, counting from 0; len(frames): clear the picture and loop
-        while True:
-            if seek:  # board drops what it has until the 0xFFFE marker, then draws the keyframe
-                here = max(shown[0], 1)
-                num = max(1, min(len(frames), {1: here + seek_frames, 2: here - seek_frames}.get(seek, 1)))
-                pkt = b"\xfe\xff" + len(keys[num - 1]).to_bytes(2, "little") + keys[num - 1]
-                seek, i = 0, num
-                ends.clear()  # the frames already sent will never be shown
-            elif i == len(frames):
-                pkt, num, i = b"\xff\xff", None, 0
-            else:
-                pkt, num = len(frames[i]).to_bytes(2, "little") + frames[i], i + 1
-                i += 1
-            while sent + len(pkt) - used > RING:  # board's buffer is full: wait for it to play
-                moved.clear()
-                await moved.wait()
-            for j in range(0, len(pkt), 20):
-                chunk = pkt[j:j + 20]
-                while sent + len(chunk) - got > IN_FLIGHT:
-                    moved.clear()
-                    await moved.wait()
-                await c.write_gatt_char(TO_BOARD, chunk, response=False)
-                sent += len(chunk)
-            if num:
-                ends.append((sent, num))
-            if time.time() - t0 >= 5:
+        # A restarted board starts blank, so carry on from the frame it showed with a keyframe.
+        seek, lost, resume = 0, False, shown[0]
+        try:
+            async with BleakClient(dev, disconnected_callback=on_lost) as client:
+                await client.start_notify(FROM_BOARD, on_report)
+                print("Connected, streaming. Ctrl+C or close the window to stop.")
                 t0 = time.time()
-                print(f"board showing frame {shown[0]}/{len(frames)}, {sent - used} bytes buffered")
-
+                i = 0  # next frame to send, counting from 0; len(frames): clear the picture and loop
+                while True:
+                    if seek or resume:  # board drops what it has until the 0xFFFE marker, then draws it
+                        here = max(shown[0], 1)
+                        num = resume or {1: here + seek_frames, 2: here - seek_frames}.get(seek, 1)
+                        num = max(1, min(len(frames), num))
+                        pkt = b"\xfe\xff" + len(keys[num - 1]).to_bytes(2, "little") + keys[num - 1]
+                        seek = resume = 0
+                        i = num
+                        ends.clear()  # the frames already sent will never be shown
+                    elif i == len(frames):
+                        pkt, num, i = b"\xff\xff", None, 0
+                    else:
+                        pkt, num = len(frames[i]).to_bytes(2, "little") + frames[i], i + 1
+                        i += 1
+                    await wait_while(lambda: sent + len(pkt) - used > RING)  # board's buffer is full
+                    for j in range(0, len(pkt), 20):
+                        chunk = pkt[j:j + 20]
+                        await wait_while(lambda: sent + len(chunk) - got > IN_FLIGHT)
+                        await client.write_gatt_char(TO_BOARD, chunk, response=False)
+                        sent += len(chunk)
+                    if num:
+                        ends.append((sent, num))
+                    if time.time() - t0 >= 5:
+                        t0 = time.time()
+                        print(f"board showing frame {shown[0]}/{len(frames)}, {sent - used} bytes buffered")
+        except (BleakError, asyncio.TimeoutError, OSError) as e:
+            print(f"Lost the board ({e}); reconnecting.")
+        client = None
 
 if __name__ == "__main__":
     try:

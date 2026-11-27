@@ -3,7 +3,8 @@
 // stream.py writes to the Nordic UART service: per frame a 2-byte little-endian length, then that
 // frame's bits exactly as in frames.h. Length 0xFFFF clears the picture (sent when the video loops).
 // The board notifies how many bytes it has received and used, seek button presses, and its tilt,
-// pause and sleep state so stream.py can mirror the screen (see bleReport).
+// pause and sleep state so stream.py can mirror the screen (see bleReport). A third characteristic,
+// 6E400004, takes one byte of TinyScreen button bits from stream.py's window, acted on as if pressed.
 // To seek, stream.py sends length 0xFFFE, then the target frame drawn from a blank picture; the board
 // drops everything it gets between the press and that marker.
 #define RING 4096  // must match stream.py
@@ -11,7 +12,8 @@ uint8_t ring[RING];
 uint32_t rxBytes, usedBytes;  // counted from the start of the connection
 uint8_t frameBuf[1024];       // must match stream.py
 bool bleConnected, bleAdvertise = true;
-uint16_t uartServ, uartRx, uartTx;  // uartRx: computer to board, uartTx: board to computer
+uint16_t uartServ, uartRx, uartTx, uartCmd;  // uartRx: computer to board, uartTx: board to computer
+volatile uint8_t bleButtons;  // from uartCmd, not yet handled
 
 void bleUuid(uint8_t *u, uint8_t id) {  // 6E40xxxx-B5A3-F393-E0A9-E50E24DCCA9E, little-endian
   const uint8_t base[16] = {0x9E, 0xCA, 0xDC, 0x24, 0x0E, 0xE5, 0xA9, 0xE0, 0x93, 0xF3, 0xA3, 0xB5, 0x00, 0x00, 0x40, 0x6E};
@@ -31,12 +33,15 @@ void bleSetup() {
   aci_gatt_update_char_value(gapServ, nameChar, 0, 8, (uint8_t *)"BadApple");
   uint8_t u[16];
   bleUuid(u, 1);
-  aci_gatt_add_serv(UUID_TYPE_128, u, PRIMARY_SERVICE, 7, &uartServ);
+  aci_gatt_add_serv(UUID_TYPE_128, u, PRIMARY_SERVICE, 9, &uartServ);
   bleUuid(u, 2);
   aci_gatt_add_char(uartServ, UUID_TYPE_128, u, 20, CHAR_PROP_WRITE_WITHOUT_RESP, ATTR_PERMISSION_NONE,
                     GATT_NOTIFY_ATTRIBUTE_WRITE, 16, 1, &uartRx);
   bleUuid(u, 3);
   aci_gatt_add_char(uartServ, UUID_TYPE_128, u, 20, CHAR_PROP_NOTIFY, ATTR_PERMISSION_NONE, 0, 16, 1, &uartTx);
+  bleUuid(u, 4);
+  aci_gatt_add_char(uartServ, UUID_TYPE_128, u, 1, CHAR_PROP_WRITE_WITHOUT_RESP, ATTR_PERMISSION_NONE,
+                    GATT_NOTIFY_ATTRIBUTE_WRITE, 16, 0, &uartCmd);
   aci_hal_set_tx_power_level(1, 3);  // +4 dBm
 }
 
@@ -83,6 +88,12 @@ void bleLoop() {
     aci_gap_set_discoverable(ADV_IND, 50 * 1000 / 625, 100 * 1000 / 625, STATIC_RANDOM_ADDR, NO_WHITE_LIST_USE,
                              sizeof(name), name, 0, NULL, 0, 0);
   }
+}
+
+uint8_t bleCommand() {  // buttons pressed in stream.py's window since the last call
+  uint8_t b = bleButtons;
+  bleButtons = 0;
+  return b;
 }
 
 // Until a computer connects, show a message instead of video. Returns true once connected.
@@ -170,6 +181,7 @@ void HCI_Event_CB(void *pckt) {
     evt_blue_aci *blue = (evt_blue_aci *)ev->data;
     if (blue->ecode == EVT_BLUE_GATT_ATTRIBUTE_MODIFIED) {
       evt_gatt_attr_modified_IDB05A1 *m = (evt_gatt_attr_modified_IDB05A1 *)blue->data;
+      if (m->attr_handle == uartCmd + 1 && m->data_length) bleButtons |= m->att_data[0];
       if (m->attr_handle != uartRx + 1) return;
       for (uint8_t i = 0; i < m->data_length; i++)
         if (rxBytes - usedBytes < RING) ring[rxBytes++ % RING] = m->att_data[i];
