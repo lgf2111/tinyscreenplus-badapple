@@ -35,6 +35,7 @@ uv run stream.py
 The board shows "Waiting for stream.py" until a computer connects, then plays as frames arrive. It advertises as `BadApple`, using the Nordic UART service.
 Each frame is sent as a 2-byte length followed by its bits. The board reports how many bytes it has received and played, so the computer keeps at most 200 bytes in flight and never gets more than 4 KB ahead.
 The video needs about 1 KB/s on average; the largest frame is 256 bytes.
+For sound, give it the video you converted: `uv run stream.py --audio VIDEO` (needs ffmpeg). The computer plays the soundtrack in step with the frame the board reports, so it pauses, waits and loops with the board.
 On macOS, run `stream.py` from Terminal; the first time, macOS asks to let Terminal use Bluetooth.
 Play/pause, double-tap, face-down sleep and leveling work the same; the skip and restart buttons do nothing when streaming, because the board doesn't hold the whole video.
 
